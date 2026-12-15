@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -57,6 +58,13 @@ def render_pptx_to_pdf(pptx_path: str, out_dir: str) -> Optional[str]:
 
 def render_pdf_to_pngs(pdf_path: str, out_dir: str, dpi: int = 130) -> List[str]:
     os.makedirs(out_dir, exist_ok=True)
+    # Remove stale previews from an earlier run so the returned count is exact.
+    for stale in os.listdir(out_dir):
+        if stale.startswith("slide") and stale.endswith(".png"):
+            try:
+                os.remove(os.path.join(out_dir, stale))
+            except OSError:
+                pass
     pdftoppm = common.which("pdftoppm")
     if not pdftoppm:
         return []
@@ -93,14 +101,18 @@ def _slide_shapes(root) -> List[dict]:
             if xfrm is not None:
                 off = xfrm.find("{%s}off" % NS["a"])
                 ext = xfrm.find("{%s}ext" % NS["a"])
-            texts = [t.text or "" for t in child.iter("{%s}t" % NS["a"])]
+            paras = []
+            for pel in child.iter("{%s}p" % NS["a"]):
+                runs = [t.text or "" for t in pel.iter("{%s}t" % NS["a"])]
+                if runs:
+                    paras.append("".join(runs))
             shapes.append({
                 "kind": "sp",
                 "x": int(off.get("x")) if off is not None else None,
                 "y": int(off.get("y")) if off is not None else None,
                 "cx": int(ext.get("cx")) if ext is not None else None,
                 "cy": int(ext.get("cy")) if ext is not None else None,
-                "text": "".join(texts),
+                "text": "\n".join(paras),
                 "size": _shape_font_size(child),
             })
         elif tag == "pic":
@@ -220,7 +232,11 @@ def _known_value(key: str, metrics: dict, artifacts: dict):
         return ml[k]
     if "case" in k and "id" in k:
         return metrics.get("case_id")
-    if "presentation" in k or "pptx" in k or "slide" in k or "deck" in k:
+    if "gold" in k:
+        return artifacts.get("page_gold_standard")
+    if "version" in k or "record" in k:
+        return artifacts.get("render_version_record")
+    if "presentation" in k or "pptx" in k or ("slide" in k and "pdf" not in k) or "deck" in k:
         return artifacts.get("pptx")
     if "evidence" in k or "mapping" in k or "source" in k:
         return artifacts.get("evidence_index")
@@ -290,6 +306,141 @@ def _sources_from_evidence(evidence: dict) -> List[dict]:
         out.append({"type": "table", "label": t.get("label"), "page": t.get("page"),
                     "caption": (t.get("caption") or "")[:120]})
     return out
+
+
+# --------------------------------------------------------------------------- #
+# Standardized deliverables: page gold standard + render/version record
+# --------------------------------------------------------------------------- #
+def _sha256_prefix(path: str, n: int = 16) -> Optional[str]:
+    """First n hex chars of a file's SHA-256, or None if unreadable."""
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()[:n]
+    except Exception:
+        return None
+
+
+def _file_info(path: Optional[str]) -> Optional[dict]:
+    if not path or not os.path.exists(path):
+        return None
+    return {
+        "path": os.path.abspath(path),
+        "filename": os.path.basename(path),
+        "bytes": os.path.getsize(path),
+        "sha256_prefix": _sha256_prefix(path),
+    }
+
+
+def build_page_gold_standard(manifest: dict, plan: dict, evidence: dict,
+                             template: dict) -> dict:
+    """Page-level gold standard + evidence mapping table (auditable deliverable)."""
+    fig_labels = {f.get("label") for f in evidence.get("figures", [])}
+    tab_labels = {t.get("label") for t in evidence.get("tables", [])}
+    n_pages = evidence.get("n_pages") or 0
+    slides = []
+    for s in plan.get("slides", []):
+        ev = s.get("evidence_mapping") or {}
+        page_ok = True
+        if ev.get("page") is not None:
+            try:
+                page_ok = 1 <= int(ev["page"]) <= n_pages if n_pages else True
+            except (TypeError, ValueError):
+                page_ok = False
+        fig = ev.get("figure")
+        tab = ev.get("table")
+        fig_ok = (not fig) or (str(fig) in fig_labels)
+        tab_ok = (not tab) or (str(tab) in tab_labels)
+        notes = s.get("speaker_notes") or {}
+        notes_ok = (isinstance(notes, dict)
+                    and all(str(notes.get(k, "")).strip() for k in ("transition", "talking", "qa")))
+        slides.append({
+            "slide_index": s.get("slide_index"),
+            "role": s.get("role"),
+            "assertion_title": s.get("assertion_title") or s.get("title"),
+            "claims_summary": s.get("bullets") or [],
+            "evidence_mapping": ev,
+            "visual_assets": [v.get("path") for v in (s.get("visuals") or [])],
+            "speaker_notes_structure": notes_ok,
+            "evidence_verified": bool(ev) and page_ok and fig_ok and tab_ok,
+        })
+    total = len(slides)
+    mapped = [s for s in slides if s["evidence_mapping"]]
+    cited = [s for s in slides if s["evidence_mapping"].get("figure") or s["evidence_mapping"].get("table")]
+    valid_cited = [s for s in cited if s["evidence_verified"]]
+    notes_ok = [s for s in slides if s["speaker_notes_structure"]]
+    return {
+        "case_id": manifest.get("case_id"),
+        "template_used": (manifest.get("input") or {}).get("template"),
+        "n_slides": total,
+        "page_limit": manifest.get("page_limit"),
+        "slides": slides,
+        "coverage_summary": {
+            "evidence_binding_rate": round(len(mapped) / total, 4) if total else 0.0,
+            "valid_citation_rate": round(len(valid_cited) / len(cited), 4) if cited else 0.0,
+            "notes_three_part_rate": round(len(notes_ok) / total, 4) if total else 0.0,
+        },
+    }
+
+
+def _tool_info() -> dict:
+    info = {}
+    for name in ("soffice", "libreoffice", "pdftoppm", "pdftotext", "pdfimages"):
+        path = common.which(name)
+        version = None
+        if path:
+            try:
+                proc = subprocess.run([path, "--version"], capture_output=True,
+                                      timeout=15, text=True)
+                line = (proc.stdout or proc.stderr).strip().splitlines()
+                version = line[0][:120] if line else None
+            except Exception:
+                version = None
+        info[name] = {"path": path, "version": version}
+    try:
+        info["fonts_available"] = common._font_map()
+    except Exception:
+        info["fonts_available"] = {}
+    return info
+
+
+def build_render_version_record(manifest: dict, plan: dict, evidence: dict,
+                                template: dict, artifacts: dict) -> dict:
+    """Source/output identities, template info, fonts, and tool versions."""
+    inp = manifest.get("input") or {}
+    py_deps = {}
+    for mod in ("lxml", "pypdf", "PIL"):
+        try:
+            m = __import__(mod)
+            ver = getattr(m, "__version__", None) or getattr(m, "VERSION", None)
+            py_deps[mod] = {"available": True, "version": str(ver) if ver else None}
+        except Exception:
+            py_deps[mod] = {"available": False, "version": None}
+    return {
+        "case_id": manifest.get("case_id"),
+        "source_files": {
+            "paper_pdf": _file_info(inp.get("pdf")),
+            "template_pptx": _file_info(inp.get("template")),
+        },
+        "output_files": {
+            "slides_pptx": _file_info(artifacts.get("pptx")),
+            "slides_pdf": _file_info(artifacts.get("pdf")),
+            "previews_png": [os.path.basename(p) for p in (artifacts.get("previews") or [])],
+        },
+        "template_info": {
+            "slide_size": template.get("slide_size"),
+            "n_layouts": template.get("n_layouts"),
+            "theme": template.get("theme"),
+        },
+        "python_deps": py_deps,
+        "tools": _tool_info(),
+        "change_log": [
+            {"step": "audit_and_render",
+             "note": "recorded source/output identities, template info, fonts and tool versions"},
+        ],
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -420,6 +571,23 @@ def main(argv=None) -> int:
         "slide_plan": os.path.abspath(args.plan),
         "case_manifest": os.path.abspath(args.case_manifest),
     }
+    # ---- standardized deliverables: page gold standard + render/version record ----
+    gold_path = os.path.join(args.output_dir, "page_gold_standard.json")
+    version_path = os.path.join(args.output_dir, "render_version_record.json")
+    try:
+        gold = build_page_gold_standard(manifest, plan, evidence, template)
+        common.save_json(gold_path, gold)
+    except Exception as e:
+        gold = {"error": str(e)}
+    try:
+        version_record = build_render_version_record(manifest, plan, evidence,
+                                                     template, artifacts)
+        common.save_json(version_path, version_record)
+    except Exception as e:
+        version_record = {"error": str(e)}
+    artifacts["page_gold_standard"] = os.path.abspath(gold_path)
+    artifacts["render_version_record"] = os.path.abspath(version_path)
+
     result = build_result(manifest, plan, audit, artifacts, evidence)
     result["uncertainty"] = uncertainty
 
