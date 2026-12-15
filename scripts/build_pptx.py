@@ -226,32 +226,36 @@ def _build_visuals(sp_children: List[str], visuals: List[dict], slide_size: dict
     gap = inch(0.15)
     per_w = int((region_w - (n - 1) * gap) / n)
     per_h = region_h
+    cap_h = inch(0.5)  # room for up to two caption lines at 11pt
     for i, vis in enumerate(visuals):
         src = vis.get("path") or vis.get("src")
         if not src or not os.path.exists(src):
             warnings.append("visual path not found: %r" % (src,))
             continue
+        cap = vis.get("caption") or vis.get("source")
         im = _image_size(src)
         x = region_x
         y = region_y
         cx = per_w
         cy = per_h
+        # Reserve caption space so the caption stays inside the region.
+        fit_h = max(int(per_h * 0.5), per_h - cap_h - inch(0.05)) if cap else per_h
         if im:
             iw, ih = im
-            cx, cy = _fit_box(iw, ih, per_w, per_h)
+            cx, cy = _fit_box(iw, ih, per_w, fit_h)
         sp_id["n"] += 1
         rid = _add_media(parts, src, counter, rels)
         x_abs = x + i * (per_w + gap) + max(0, (per_w - cx) // 2)
         sp_children.append(ooxml.build_picture(
             sp_id["n"], "Picture %d" % (i + 1), rid, x_abs, y, cx, cy,
             descr=vis.get("alt", "")))
-        cap = vis.get("caption") or vis.get("source")
         if cap:
             sp_id["n"] += 1
             cap_paras = _text_paras([str(cap)], 11.0, color="595959")
             sp_children.append(ooxml.build_tx_shape(
-                sp_id["n"], "Source %d" % (i + 1), x_abs, y + cy + inch(0.05),
-                cx, inch(0.28), cap_paras, size=11.0, color="595959"))
+                sp_id["n"], "Source %d" % (i + 1), x + i * (per_w + gap),
+                y + cy + inch(0.05), per_w, cap_h, cap_paras, size=11.0,
+                color="595959"))
 
 
 def _build_table(sp_children: List[str], table: dict, sp_id: dict,
@@ -304,8 +308,10 @@ def _build_speaker_notes(parts: dict, slide_part: str, notes: dict,
 
 def _build_slide_from_layout(parts: dict, template: dict, slide_size: dict,
                              slide: dict, counter: dict, warnings: List[str],
-                             font: Optional[str], assets_base: str) -> str:
+                             font: Optional[str], assets_base: str,
+                             features: Optional[dict] = None) -> str:
     role = slide.get("role", "content")
+    do_fit = bool((features or {}).get("font_fit", True))
     layout_idx = pick_layout(template, role, slide.get("layout_idx"))
     layout = template["layouts"][layout_idx]
     slide_no = counter["slide"] + 1
@@ -332,12 +338,15 @@ def _build_slide_from_layout(parts: dict, template: dict, slide_size: dict,
     # ---- title ----
     if title:
         tbox = {"cx": title_pos["cx"], "cy": title_pos["cy"]}
-        fit = fit_font_size(_title_paras(title, DEFAULT_TITLE_PT, color, font),
-                            tbox["cx"], tbox["cy"], max_pt=DEFAULT_TITLE_PT,
-                            min_pt=18.0)
-        if fit["overflow"]:
-            warnings.append("slide %d: title shrunk to %.1fpt (possible overflow)" % (slide_no, fit["size"]))
-        paras = _title_paras(title, fit["size"], color, font)
+        title_size = DEFAULT_TITLE_PT
+        if do_fit:
+            fit = fit_font_size(_title_paras(title, DEFAULT_TITLE_PT, color, font),
+                                tbox["cx"], tbox["cy"], max_pt=DEFAULT_TITLE_PT,
+                                min_pt=18.0)
+            title_size = fit["size"]
+            if fit["overflow"]:
+                warnings.append("slide %d: title shrunk to %.1fpt (possible overflow)" % (slide_no, title_size))
+        paras = _title_paras(title, title_size, color, font)
         has_title_ph = any(p.get("type") in ("title", "ctrTitle")
                            for p in layout.get("placeholders", []))
         if has_title_ph:
@@ -352,12 +361,12 @@ def _build_slide_from_layout(parts: dict, template: dict, slide_size: dict,
             sp_children.append(ooxml.build_placeholder_shape(
                 sp_id["n"], "Title", ph_idx, ph_type,
                 title_pos["x"], title_pos["y"], title_pos["cx"], title_pos["cy"],
-                paras, size=fit["size"], color=color, font=font))
+                paras, size=title_size, color=color, font=font))
         else:
             sp_id["n"] += 1
             sp_children.append(ooxml.build_tx_shape(
                 sp_id["n"], "Title", title_pos["x"], title_pos["y"],
-                title_pos["cx"], title_pos["cy"], paras, size=fit["size"],
+                title_pos["cx"], title_pos["cy"], paras, size=title_size,
                 color=color, font=font))
 
     # ---- body / content ----
@@ -405,12 +414,15 @@ def _build_slide_from_layout(parts: dict, template: dict, slide_size: dict,
         vis_h = body_cy
 
     if text_box is not None and body_paras:
-        fit = fit_font_size(body_paras, text_box["cx"], text_box["cy"],
-                            max_pt=DEFAULT_BODY_PT, min_pt=MIN_READABLE_PT)
-        if fit["overflow"]:
-            warnings.append("slide %d: body text overflows at %.1fpt minimum" % (slide_no, fit["size"]))
+        body_size = DEFAULT_BODY_PT
+        if do_fit:
+            fit = fit_font_size(body_paras, text_box["cx"], text_box["cy"],
+                                max_pt=DEFAULT_BODY_PT, min_pt=MIN_READABLE_PT)
+            body_size = fit["size"]
+            if fit["overflow"]:
+                warnings.append("slide %d: body text overflows at %.1fpt minimum" % (slide_no, body_size))
         # rebuild paragraphs at chosen size
-        body_paras = _text_paras(bullets, fit["size"], body_color, font, bullet=True)
+        body_paras = _text_paras(bullets, body_size, body_color, font, bullet=True)
         has_body_ph = any(p.get("type") == body_ph_type
                           for p in layout.get("placeholders", []))
         if has_body_ph:
@@ -420,12 +432,12 @@ def _build_slide_from_layout(parts: dict, template: dict, slide_size: dict,
             sp_children.append(ooxml.build_placeholder_shape(
                 sp_id["n"], "Content", ph_idx, body_ph_type,
                 text_box["x"], text_box["y"], text_box["cx"], text_box["cy"],
-                body_paras, size=fit["size"], color=body_color, font=font))
+                body_paras, size=body_size, color=body_color, font=font))
         else:
             sp_id["n"] += 1
             sp_children.append(ooxml.build_tx_shape(
                 sp_id["n"], "Content", text_box["x"], text_box["y"],
-                text_box["cx"], text_box["cy"], body_paras, size=fit["size"],
+                text_box["cx"], text_box["cy"], body_paras, size=body_size,
                 color=body_color, font=font))
 
     if has_visuals:
@@ -473,12 +485,60 @@ def _build_slide_from_layout(parts: dict, template: dict, slide_size: dict,
 # --------------------------------------------------------------------------- #
 # Clone an existing starting slide
 # --------------------------------------------------------------------------- #
+def _shape_geometry(sp) -> Optional[dict]:
+    """Read a shape's xfrm off/ext as EMU ints {x,y,cx,cy} (or None)."""
+    xfrm = sp.find("{%s}spPr" % NS["p"])
+    if xfrm is not None:
+        xfrm = xfrm.find("{%s}xfrm" % NS["a"])
+    if xfrm is None:
+        return None
+    off = xfrm.find("{%s}off" % NS["a"])
+    ext = xfrm.find("{%s}ext" % NS["a"])
+    try:
+        return {"x": int(off.get("x")), "y": int(off.get("y")),
+                "cx": int(ext.get("cx")), "cy": int(ext.get("cy"))}
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _set_shape_ext(sp, cx: int, cy: int) -> None:
+    """Overwrite a shape's xfrm ext size (keeps its offset)."""
+    xfrm = sp.find("{%s}spPr" % NS["p"])
+    if xfrm is not None:
+        xfrm = xfrm.find("{%s}xfrm" % NS["a"])
+    if xfrm is not None:
+        ext = xfrm.find("{%s}ext" % NS["a"])
+        if ext is not None:
+            ext.set("cx", str(int(cx)))
+            ext.set("cy", str(int(cy)))
+
+
+def _clear_slides(parts: dict) -> None:
+    """Drop every registered starting slide (keeps masters/layouts/theme).
+
+    Used when clone mode rebuilds the deck: the starting slides are replaced by
+    freshly cloned parts, so their sldIdLst/rels entries must not linger and
+    duplicate the first cloned slide.
+    """
+    pres = ooxml.parse_xml(parts["ppt/presentation.xml"])
+    sldIdLst = pres.find("{%s}sldIdLst" % NS["p"])
+    if sldIdLst is not None:
+        for sld in list(sldIdLst.findall("{%s}sldId" % NS["p"])):
+            sldIdLst.remove(sld)
+    parts["ppt/presentation.xml"] = serialize_xml(pres)
+    prels_path = "ppt/_rels/presentation.xml.rels"
+    prels = ooxml.parse_rels(parts.get(prels_path, ooxml.build_rels([])))
+    prels = [r for r in prels if r.get("Type") != ooxml.REL_TYPE["slide"]]
+    parts[prels_path] = ooxml.build_rels(prels)
+
+
 def _clone_slide(parts: dict, template: dict, slide_size: dict, slide: dict,
                  counter: dict, warnings: List[str], font: Optional[str],
-                 assets_base: str) -> str:
+                 assets_base: str, features: Optional[dict] = None) -> str:
     src_idx = slide.get("clone_slide_idx")
     src = template["slides"][src_idx]
     src_part = src["part"]
+    do_fit = bool((features or {}).get("font_fit", True))
 
     counter["slide"] += 1
     slide_no = counter["slide"]
@@ -495,62 +555,140 @@ def _clone_slide(parts: dict, template: dict, slide_size: dict, slide: dict,
         new_rels.append(r)
     parts[ooxml._rels_path_for(slide_part)] = ooxml.build_rels(new_rels)
 
-    # rewrite slide xml: replace title/body placeholder text, append visuals/table
+    # rewrite slide xml: fill title/body with anti-overflow sizing, split the
+    # body band into 40% text / 60% visual when media is present, and append
+    # an evidence footer (consistent with _build_slide_from_layout).
     root = ooxml.parse_xml(parts[slide_part])
     title = slide.get("assertion_title") or slide.get("title") or ""
     bullets = slide.get("bullets") or []
     color = slide.get("color")
     body_color = slide.get("body_color") or color
-
-    title_set = False
-    body_set = False
-    for sp in root.iter("{%s}sp" % NS["p"]):
-        ph = sp.find(".//{%s}ph" % NS["p"])
-        txbody = sp.find("{%s}txBody" % NS["p"])
-        if txbody is None:
-            continue
-        parent = sp
-        if ph is not None:
-            ptype = ph.get("type") or "body"
-            if ptype in ("title", "ctrTitle") and title:
-                parent.remove(txbody)
-                frag = _fragment(ooxml.build_text_body(_title_paras(title, DEFAULT_TITLE_PT, color, font),
-                                                       default_size=DEFAULT_TITLE_PT, default_color=color, default_font=font))
-                parent.append(frag)
-                title_set = True
-            elif ptype == "body" and bullets:
-                parent.remove(txbody)
-                frag = _fragment(ooxml.build_text_body(_text_paras(bullets, DEFAULT_BODY_PT, body_color, font, bullet=True),
-                                                       default_size=DEFAULT_BODY_PT, default_color=body_color, default_font=font))
-                parent.append(frag)
-                body_set = True
-        elif not body_set and bullets:
-            # fallback: first plain text box (subtitle/body) gets the bullets
-            parent.remove(txbody)
-            frag = _fragment(ooxml.build_text_body(_text_paras(bullets, DEFAULT_BODY_PT, body_color, font, bullet=True),
-                                                   default_size=DEFAULT_BODY_PT, default_color=body_color, default_font=font))
-            parent.append(frag)
-            body_set = True
-    # append new shapes for visuals/table (best effort, use safe area)
-    spTree = root.find("{%s}cSld" % NS["p"]).find("{%s}spTree" % NS["p"])
-    safe = _safe_area(slide_size)
     visuals = slide.get("visuals") or []
     table = slide.get("table")
+    has_visuals = bool(visuals)
+    has_table = bool(table)
+    has_media = has_visuals or has_table
+
+    safe = _safe_area(slide_size)
+
+    # locate title / body placeholder (fallback: first plain text box)
+    title_sp = None
+    body_sp = None
+    txbox_sp = None
+    for sp in root.iter("{%s}sp" % NS["p"]):
+        ph = sp.find(".//{%s}ph" % NS["p"])
+        if ph is not None:
+            ptype = ph.get("type") or "body"
+            if ptype in ("title", "ctrTitle"):
+                title_sp = sp
+            elif ptype == "body" and body_sp is None:
+                body_sp = sp
+        elif txbox_sp is None and sp.find("{%s}txBody" % NS["p"]) is not None:
+            txbox_sp = sp
+
+    def _replace_txbody(sp, paras, size, col, fnt):
+        txbody = sp.find("{%s}txBody" % NS["p"])
+        if txbody is None:
+            return
+        sp.remove(txbody)
+        frag = _fragment(ooxml.build_text_body(paras, default_size=size,
+                                               default_color=col, default_font=fnt))
+        sp.append(frag)
+
+    # ---- title (with anti-overflow sizing) ----
+    if title and title_sp is not None:
+        geom = _shape_geometry(title_sp) or {"x": safe["title"]["x"], "y": safe["title"]["y"],
+                                             "cx": safe["title"]["cx"], "cy": safe["title"]["cy"]}
+        title_size = DEFAULT_TITLE_PT
+        if do_fit:
+            fit = fit_font_size(_title_paras(title, DEFAULT_TITLE_PT, color, font),
+                                geom["cx"], geom["cy"], max_pt=DEFAULT_TITLE_PT,
+                                min_pt=18.0)
+            title_size = fit["size"]
+            if fit["overflow"]:
+                warnings.append("slide %d: title shrunk to %.1fpt (possible overflow)" % (slide_no, title_size))
+        _replace_txbody(title_sp, _title_paras(title, title_size, color, font),
+                        title_size, color, font)
+
+    # ---- body (placeholder or first text box) ----
+    body_target = body_sp if body_sp is not None else txbox_sp
+    body_geom = None
+    if body_target is not None:
+        body_geom = _shape_geometry(body_target) or {"x": safe["body"]["x"], "y": safe["body"]["y"],
+                                                     "cx": safe["body"]["cx"], "cy": safe["body"]["cy"]}
+
+    if bullets and body_target is not None:
+        # when media is also present, keep 40% for text and 60% for media
+        if has_media:
+            text_h = int(body_geom["cy"] * 0.40)
+            _set_shape_ext(body_target, body_geom["cx"], text_h)
+            text_cy = text_h
+        else:
+            text_cy = body_geom["cy"]
+        body_size = DEFAULT_BODY_PT
+        if do_fit:
+            fit = fit_font_size(_text_paras(bullets, DEFAULT_BODY_PT, body_color, font, bullet=True),
+                                body_geom["cx"], text_cy, max_pt=DEFAULT_BODY_PT,
+                                min_pt=MIN_READABLE_PT)
+            body_size = fit["size"]
+            if fit["overflow"]:
+                warnings.append("slide %d: body text overflows at %.1fpt minimum" % (slide_no, body_size))
+        _replace_txbody(body_target, _text_paras(bullets, body_size, body_color, font, bullet=True),
+                        body_size, body_color, font)
+
+    # ---- visuals / table in the lower band (below shrunk text) ----
+    spTree = root.find("{%s}cSld" % NS["p"]).find("{%s}spTree" % NS["p"])
     rels = new_rels
     sp_id = {"n": 1000}
-    if visuals:
+    body_x = body_geom["x"] if body_geom else safe["body"]["x"]
+    body_y = body_geom["y"] if body_geom else safe["body"]["y"]
+    body_cx = body_geom["cx"] if body_geom else safe["body"]["cx"]
+    body_cy = body_geom["cy"] if body_geom else safe["body"]["cy"]
+    body_bottom = body_y + body_cy
+    if has_media:
+        if bullets:
+            vis_y = body_y + int(body_cy * 0.40) + inch(0.1)
+        else:
+            vis_y = body_y
+        vis_h = body_bottom - vis_y - inch(0.05)
+    else:
+        vis_y = body_bottom
+        vis_h = 0
+    if has_visuals and vis_h > 0:
         sp_children = []
         _build_visuals(sp_children, visuals, slide_size, parts, rels, counter,
-                       sp_id, safe["body"]["x"], safe["body"]["y"],
-                       safe["body"]["cx"], safe["body"]["cy"], warnings)
+                       sp_id, body_x, vis_y, body_cx, vis_h, warnings)
         for child in sp_children:
             spTree.append(_fragment(child))
-    if table:
+    if has_table and vis_h > 0:
         sp_children = []
-        _build_table(sp_children, table, sp_id, safe["body"]["x"], safe["body"]["y"],
-                     safe["body"]["cx"], safe["body"]["cy"], color=body_color, font=font)
+        _build_table(sp_children, table, sp_id, body_x, vis_y, body_cx, vis_h,
+                     color=body_color, font=font)
         for child in sp_children:
             spTree.append(_fragment(child))
+
+    # ---- evidence footer (same as layout-based path) ----
+    ev = slide.get("evidence_mapping") or {}
+    src_label = slide.get("source_label")
+    if not src_label and ev:
+        parts_ = []
+        if ev.get("figure"):
+            parts_.append(str(ev["figure"]))
+        if ev.get("table"):
+            parts_.append(str(ev["table"]))
+        if ev.get("page"):
+            parts_.append("p.%s" % ev["page"])
+        if ev.get("section"):
+            parts_.append(str(ev["section"]))
+        if parts_:
+            src_label = "Source: " + ", ".join(parts_)
+    if src_label:
+        sp_id["n"] += 1
+        spTree.append(_fragment(ooxml.build_tx_shape(
+            sp_id["n"], "EvidenceFooter", inch(MARGIN),
+            slide_size.get("cy_emu", DEFAULT_H) - inch(0.42),
+            slide_size.get("cx_emu", DEFAULT_W) - 2 * inch(MARGIN), inch(0.3),
+            _text_paras([src_label], 10.5, color="7F7F7F"), size=10.5, color="7F7F7F")))
 
     parts[slide_part] = serialize_xml(root)
     parts[ooxml._rels_path_for(slide_part)] = ooxml.build_rels(rels)
@@ -566,7 +704,8 @@ def _clone_slide(parts: dict, template: dict, slide_size: dict, slide: dict,
 # Main
 # --------------------------------------------------------------------------- #
 def build(plan: dict, template_path: str, output_path: str,
-          template_schema: Optional[dict] = None, assets_base: str = "") -> dict:
+          template_schema: Optional[dict] = None, assets_base: str = "",
+          features: Optional[dict] = None) -> dict:
     parts = ooxml.read_pptx(template_path)
     template = template_schema if template_schema is not None else ooxml.read_template(template_path)
     slide_size = template.get("slide_size") or {
@@ -592,14 +731,21 @@ def build(plan: dict, template_path: str, output_path: str,
     warnings: List[str] = []
     built = []
 
+    # In clone mode the starting slides are rewritten and replaced; clear their
+    # registrations so the cloned parts do not duplicate the first slide.
+    if any(s.get("clone_slide_idx") is not None for s in plan.get("slides", [])) \
+            and template.get("n_slides"):
+        _clear_slides(parts)
+
     for slide in plan.get("slides", []):
         role = slide.get("role", "content")
         if slide.get("clone_slide_idx") is not None and template.get("n_slides"):
             part = _clone_slide(parts, template, slide_size, slide, counter,
-                                warnings, font, assets_base)
+                                warnings, font, assets_base, features)
         else:
             part = _build_slide_from_layout(parts, template, slide_size, slide,
-                                            counter, warnings, font, assets_base)
+                                            counter, warnings, font, assets_base,
+                                            features)
         built.append({"slide_index": slide.get("slide_index"),
                       "role": role, "part": part})
 
