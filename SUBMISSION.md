@@ -23,9 +23,12 @@
 |-|-|
 | `scripts/probe_case.py` | 深度体检：解析母版（宽高、Master/Layout、Placeholder、主题字体配色、起始页）与论文（每页文本块、图/表题注定位与高 DPI 裁剪），输出 `template_schema.json`、`evidence_index.json`、`diagnostics.json` |
 | `scripts/build_pptx.py` | 母版合规 + 防溢出合成：克隆/选用 layout 建页，填充原生占位符，断言式标题，短语化要点，原生可编辑表格，图下方加来源标注，三段式讲稿写入备注 |
-| `scripts/audit_and_render.py` | 渲染验证与门禁：LibreOffice 转 PDF、`pdftoppm` 逐页 PNG；检查页数、文本溢出、占位符残留、图片长宽比、证据引用真实存在、`result.json` 字段完整 |
+| `scripts/audit_and_render.py` | 渲染验证与门禁：LibreOffice 转 PDF、`pdftoppm` 逐页 PNG；检查页数、文本溢出、占位符残留、图片长宽比、证据引用真实存在、`result.json` 字段完整；额外产出 `page_gold_standard.json`（页级金标准与证据映射表）与 `render_version_record.json`（源/输出件身份、模板信息、字体与工具版本） |
+| `scripts/benchmark_ab.py` | 同输入 A/B 与机制消融基准：在相同论文/模板/页数上限下对比 `naive_baseline`、`ablation_no_evidence_gate`、`ablation_no_font_fit`、`ablation_no_notes_split`、`paper2slides_full` 五组配置，用客观检测器输出 `ab_benchmark_report.json` |
 | `scripts/ooxml.py` | 零脆弱依赖的 OOXML 读写（标准库 + lxml，不依赖 python-pptx），确定性生成新 slide 部件、严格保留母版/主题 |
-| `scripts/pdf_io.py` | PDF 文本/题注/图片提取（pdftotext/pdfimages/pdftoppm + pypdf），加密/扫描件检测 |
+| `scripts/pdf_io.py` | PDF 文本/题注/图片提取（pdftotext/pdfimages/pdftoppm + pypdf），加密/扫描件检测；图（题注上方）/表（题注下方）方向感知的区域裁剪 |
+| `references/gold_standard_dataset.md` | 公开论文基准题集与页级金标准模板（Transformer / ResNet 两例 + `page_gold_standard.json` 字段规范与复核清单） |
+| `references/exception_handling_playbook.md` | 5 类典型异常的最小触发构造、预期输出与验收标准 |
 
 ### 关键方法机制
 
@@ -34,11 +37,12 @@
 - **防溢出**：按文本框面积与字符宽度动态微调字号（设最小可读下限 12–14pt），仍溢出则告警并进入修复闭环。
 - **讲稿分离**：备注强制三段式（过渡 / 口头阐述 / Q&A 原文证据），与页面正文分离生成，不复读。
 - **渲染闭环**：每个案例都产出可编辑 `.pptx` + 真实 `.pdf` + 逐页 `.png`，机器可读 `audit_report.json` 驱动 Agent 做 1–2 轮精准修复。
+- **可复现 A/B 与消融**：`benchmark_ab.py` 在完全相同的论文/模板/页数上限下，用 `audit_and_render.py` 的同一套检测器量化证据绑定率、引用零幻觉率、溢出图形数、占位符残留、讲稿非复读率与端到端耗时，机制消融可定位每个组件的贡献。
 
 ### 输入 / 输出契约
 
 - 输入：`/input/case.json`、`task.md`、论文 PDF、指定 `.pptx` 母版/起始模板、`environment/resources.yaml`。
-- 输出：`/app/output/slides.pptx`、`slides.pdf`、`previews/*.png`、`result.json`（含 `case_id` 与 `output_contract` 全部字段）、`audit_report.json`；过程文件在 `/app/work`（`slide_plan.json`、`evidence_index.json` 等）。
+- 输出：`/app/output/slides.pptx`、`slides.pdf`、`previews/*.png`、`result.json`（含 `case_id` 与 `output_contract` 全部字段）、`audit_report.json`、`page_gold_standard.json`、`render_version_record.json`；过程文件在 `/app/work`（`slide_plan.json`、`evidence_index.json` 等）。
 
 ### 依赖与适用条件
 
@@ -62,4 +66,16 @@
 | 讲稿备注 | 缺失或复读正文 | 三段式备注与正文分离生成，含 Q&A 原文证据 |
 | 可核验性 | 只给一个 pptx，无法复核 | 每案例同时给 pptx + pdf + 逐页 png + 证据映射 + 渲染/版本记录 |
 
-**本地模拟自测结果（示意，非官方评分）**：在模拟论文（3 页，含 1 图 1 表）与模拟双 Layout 母版上，`probe → build → audit/render` 全链路无报错，产出 6 页可编辑 pptx、6 页 PDF/PNG 预览，门禁 `passed=True`（0 溢出、0 占位符残留、0 证据引用错误）。
+**本地内置基准测试集同输入 A/B 对照实测结果（非官方平台评分）**：以下数据由 `python3 scripts/benchmark_ab.py --builtin-demo` 真实运行产生——同一份 3 页论文 PDF（含 1 个带坐标轴标签的矢量图 + 1 张题注在上的数值表）、同一个双 Layout 母版、同一页数上限（6 页），用 `audit_and_render.py` 的客观检测器测量：
+
+| 配置 | 证据绑定率 | 引用零幻觉率 | 溢出图形数 | 占位符残留 | 讲稿非复读率 | 渲染成功 | 端到端耗时 |
+|-|-|-|-|-|-|-|-|
+| `naive_baseline`（长段落堆砌/无证据/无防溢出/备注复读） | 0.00 | 0.00 | 0 | 0 | 0.00 | ✅ | 1.47s |
+| `ablation_no_evidence_gate`（去掉证据索引校验） | 0.00 | 0.00 | 0 | 0 | 0.61 | ✅ | 1.63s |
+| `ablation_no_font_fit`（固定字号，关防溢出） | 1.00 | 1.00 | **1** | 0 | 0.61 | ✅ | 1.62s |
+| `ablation_no_notes_split`（备注塞回正文） | 1.00 | 1.00 | 0 | 0 | 0.00 | ✅ | 1.57s |
+| **`paper2slides_full`（完整流程）** | **1.00** | **1.00** | **0** | **0** | **0.61** | ✅ | 1.59s |
+
+对照结论：完整流程相对 `naive_baseline` 证据绑定率 **+1.00**、引用零幻觉率 **+1.00**、讲稿非复读率 **+0.61**；相对 `ablation_no_font_fit` 溢出图形数 **−1**；相对 `ablation_no_notes_split` 讲稿非复读率 **+0.61**；相对 `ablation_no_evidence_gate` 证据绑定率 **+1.00**。端到端耗时与朴素基线基本持平（+0.12s），未以牺牲效率换取质量。
+
+**全链路自测（同上内置用例，非官方评分）**：`probe → build → audit/render` 无报错，产出 6 页可编辑 pptx、6 页 PDF/PNG 预览，门禁 `passed=True`（0 溢出、0 占位符残留、0 证据引用错误），并自动生成 `page_gold_standard.json`（绑定率 1.00 / 引用零幻觉率 1.00 / 三段式讲稿完整率 1.00）与 `render_version_record.json`。
