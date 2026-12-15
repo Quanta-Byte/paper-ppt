@@ -116,7 +116,7 @@ python3 "$SKILL_DIR/scripts/audit_and_render.py" \
   --evidence /app/work/evidence_index.json
 ```
 
-`audit_and_render.py` 会：用 LibreOffice 转 PDF、用 `pdftoppm` 出逐页 PNG；做门禁检查（页数、文本溢出、占位符残留、图片长宽比、证据引用真实存在、`result.json` 字段完整）；写出 `audit_report.json` 与 `result.json`。
+`audit_and_render.py` 会：用 LibreOffice 转 PDF、用 `pdftoppm` 出逐页 PNG；做门禁检查（页数、文本溢出、占位符残留、图片长宽比、证据引用真实存在、`result.json` 字段完整）；写出 `audit_report.json`、`result.json`、`page_gold_standard.json`（页级金标准与证据映射表，含 `coverage_summary` 的绑定率/引用零幻觉率/三段式讲稿完整率）与 `render_version_record.json`（源/输出件身份、模板信息、字体与工具版本）。
 
 **修复闭环**：读 `audit_report.json` 的 `issues[]` 与 `fix_hints[]`，必要时看 `previews/` 的 PNG，针对溢出/引用错位做 **1–2 轮精准修复**后重跑渲染；不要无限重试（预算有限）。`result.json` 由脚本诚实生成，字段含 `case_id`、`status`、`output_contract`、`artifacts`、`sources`、`uncertainty`、`change_log`。
 
@@ -145,9 +145,10 @@ python3 "$SKILL_DIR/scripts/audit_and_render.py" \
 |-|-|
 | `scripts/probe_case.py` | 输入/模板深度体检，输出 `template_schema.json`、`evidence_index.json`、`diagnostics.json`、`case_manifest.json` |
 | `scripts/build_pptx.py` | 母版合规 + 防溢出的 PPTX 合成，输出 `out.pptx` 与 `out.pptx.build_report.json` |
-| `scripts/audit_and_render.py` | 渲染验证 + 门禁自检，输出 `slides.pptx`、`slides.pdf`、`previews/*.png`、`audit_report.json`、`result.json` |
+| `scripts/audit_and_render.py` | 渲染验证 + 门禁自检，输出 `slides.pptx`、`slides.pdf`、`previews/*.png`、`audit_report.json`、`result.json`、`page_gold_standard.json`、`render_version_record.json` |
+| `scripts/benchmark_ab.py` | 同输入 A/B 与机制消融基准（`--builtin-demo` 无需联网），输出 `ab_benchmark_report.json` |
 | `scripts/ooxml.py` | 零脆弱依赖的 OOXML 读写（仅标准库 + lxml），不依赖 python-pptx |
-| `scripts/pdf_io.py` | PDF 文本/图片/题注提取（pdftotext/pdfimages/pdftoppm + pypdf） |
+| `scripts/pdf_io.py` | PDF 文本/图片/题注提取（pdftotext/pdfimages/pdftoppm + pypdf），图/表方向感知区域裁剪 |
 | `scripts/common.py` | 字体发现、JSON、路径等公共工具 |
 
 依赖说明：脚本只需 Python 标准库 + `lxml`（近乎普遍存在）+ 命令行工具 `soffice`/`pdftotext`/`pdfimages`/`pdftoppm`/`fc-list`（评测环境已列在资源清单）；`pypdf`、`Pillow` 可选，缺失时自动降级并告警。
