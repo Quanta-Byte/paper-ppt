@@ -193,6 +193,10 @@ def _crop_region_between(lines: List[dict], caption_line: dict, page_top: float,
     The region spans from just above the nearest preceding line (or the page
     top) down to the caption top, across the full text width (with a small
     margin). Returns a bbox in page-point coordinates {x0,y0,x1,y1}.
+
+    Kept for backward compatibility; new calls should prefer
+    ``_crop_region_for_caption`` which is direction-aware (figure body sits
+    above its caption, table body sits below its caption).
     """
     above = [ln for ln in lines if ln["y1"] < caption_line["y0"] - 2]
     if above:
@@ -206,6 +210,82 @@ def _crop_region_between(lines: List[dict], caption_line: dict, page_top: float,
     if y1 - y0 < 20:  # fallback if almost no gap
         y0 = max(0, y1 - 0.45 * (y1 - page_top))
     return {"x0": x0, "y0": y0, "x1": x1, "y1": y1}
+
+
+def _is_body_paragraph(line: dict, max_text_width: float) -> bool:
+    """Heuristic: a wide, long line is running prose, not an axis tick/legend."""
+    width = line["x1"] - line["x0"]
+    n_chars = len(line.get("text", ""))
+    return width >= 0.62 * max_text_width and n_chars >= 40
+
+
+def _crop_region_for_caption(lines: List[dict], caption_line: dict, is_fig: bool,
+                             page_top: float = 0.0, page_bottom: float = 792.0) -> dict:
+    """Direction-aware figure/table region around a caption.
+
+    * is_fig=True: the figure body sits ABOVE the caption. Scan upward from the
+      caption, skipping short/narrow in-figure axis labels and legend lines, until
+      a main prose paragraph line (wide and long, >25pt away) or the page top.
+      Cap height at 0.68 * page_height to avoid a whole-page miscrop.
+    * is_fig=False: the table body sits BELOW the caption. Scan downward from the
+      caption bottom until the next prose paragraph or another figure/table
+      caption, or the page bottom. Cap height at 0.65 * page_height.
+
+    Always returns a safe, clamped bbox in page-point coordinates {x0,y0,x1,y1}
+    and never raises on missing/empty input.
+    """
+    x0 = 0.0
+    x1 = max((ln["x1"] for ln in lines), default=612.0) if lines else 612.0
+    page_top = float(page_top)
+    page_bottom = float(page_bottom) if page_bottom and page_bottom > page_top else (page_top + 792.0)
+    page_height = max(1.0, page_bottom - page_top)
+
+    if not lines:
+        if is_fig:
+            return {"x0": x0, "y0": page_top, "x1": x1, "y1": caption_line["y0"]}
+        return {"x0": x0, "y0": caption_line["y1"], "x1": x1, "y1": page_bottom}
+
+    max_text_width = max((ln["x1"] - ln["x0"]) for ln in lines) or 612.0
+
+    if is_fig:
+        # figure above caption
+        y1 = float(caption_line["y0"])
+        above = sorted([ln for ln in lines if ln["y1"] < y1 - 2],
+                       key=lambda ln: ln["y0"], reverse=True)
+        y0 = page_top
+        for ln in above:
+            if ln["y0"] < page_top:
+                continue
+            dist = y1 - ln["y1"]
+            if dist > 25 and _is_body_paragraph(ln, max_text_width):
+                y0 = float(ln["y1"])
+                break
+        max_h = 0.68 * page_height
+        if y1 - y0 > max_h:
+            y0 = y1 - max_h
+    else:
+        # table below caption
+        y0 = float(caption_line["y1"])
+        below = sorted([ln for ln in lines if ln["y0"] > y0 + 2],
+                       key=lambda ln: ln["y0"])
+        y1 = page_bottom
+        for ln in below:
+            if ln["y1"] > page_bottom:
+                continue
+            if CAPTION_LINE_RE.match(ln.get("text", "")):
+                y1 = float(ln["y0"])
+                break
+            if _is_body_paragraph(ln, max_text_width):
+                y1 = float(ln["y0"])
+                break
+        max_h = 0.65 * page_height
+        if y1 - y0 > max_h:
+            y1 = y0 + max_h
+
+    # final safety clamp (never empty, never out of page)
+    y0 = max(page_top, min(y0, y1 - 8.0))
+    y1 = min(page_bottom, max(y1, y0 + 8.0))
+    return {"x0": x0, "y0": round(y0, 1), "x1": x1, "y1": round(y1, 1)}
 
 
 def analyze_pdf(pdf_path: str, assets_dir: str, dpi: int = 200) -> dict:
@@ -284,9 +364,12 @@ def analyze_pdf(pdf_path: str, assets_dir: str, dpi: int = 200) -> dict:
                 "crop_asset": None,
                 "crop_ok": False,
             }
-            # crop region above caption
+            # crop region around caption (direction-aware: figure body above,
+            # table body below the caption line)
             try:
-                region = _crop_region_between(lines, ln, page_top=0.0)
+                page_h = page_info.get("height_pt") or 792.0
+                region = _crop_region_for_caption(lines, ln, is_fig,
+                                                  page_top=0.0, page_bottom=page_h)
                 asset = _crop_and_save(pdf_path, pageno, region, assets_dir,
                                        "%s_p%d" % (item["label"].replace(" ", "_").replace(".", ""), pageno),
                                        dpi=dpi)
